@@ -2209,6 +2209,22 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({
   const voiceInputRef = useRef<string>(''); // Ref for capturing in async handlers
   const textInputRef = useRef<HTMLInputElement>(null); // Ref for input focus
   const isStealthRef = useRef<boolean>(false); // Tracks if the next expansion should be stealthy
+  const stealthResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Arm the no-focus (showWindow(true) → showInactive) path for the next
+  // expansion, with a safety reset in case no expansion follows. Async
+  // screenshot captures re-arm this after the user finishes selecting
+  // (Issue #853): a background Ctrl+Shift+H selection can outlive the
+  // 500 ms window armed when the global shortcut first fired, and expanding
+  // the overlay afterwards would otherwise call focus() on Windows and blur a
+  // proctoring page.
+  const armStealthExpansion = (ms = 500) => {
+    isStealthRef.current = true;
+    if (stealthResetTimerRef.current) clearTimeout(stealthResetTimerRef.current);
+    stealthResetTimerRef.current = setTimeout(() => {
+      stealthResetTimerRef.current = null;
+      isStealthRef.current = false;
+    }, ms);
+  };
   // Startup-flicker guards (restored from 2de1b62, reverted by 18b139b):
   //  - isExpandedEffectInitializedRef: skip the FIRST run of the visibility-sync
   //    effect so the mount-time isExpanded=true does not fire showWindow() and
@@ -5885,6 +5901,10 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({
     if (isExpanded) {
       window.electronAPI.showWindow(isStealthRef.current);
       isStealthRef.current = false; // Reset back to default
+      if (stealthResetTimerRef.current) {
+        clearTimeout(stealthResetTimerRef.current);
+        stealthResetTimerRef.current = null;
+      }
       // Force a re-measure after re-expand. While hidden, reportShellSize is
       // suppressed (see its !isExpandedRef guard) AND the ResizeObserver does
       // not fire on opacity/scale/y transforms (they don't change offsetHeight)
@@ -11832,9 +11852,13 @@ Provide only the answer, nothing else.`;
   // expands the overlay, as an attached capture does: collapsed, the notice
   // would expire unseen.
   const activeWindowScreenshot = async () => {
+    const preserveFocus = isStealthRef.current;
     try {
       await runActiveWindowShot({
-        capture: () => window.electronAPI.takeActiveWindowScreenshot(),
+        // Re-armed once the capture settles: attach and failed both expand (#853).
+        capture: () => window.electronAPI.takeActiveWindowScreenshot().finally(() => {
+          if (preserveFocus) armStealthExpansion();
+        }),
         pending: pendingShotsRef.current,
         attach: handleScreenshotAttach,
         failed: (error) => {
@@ -11862,12 +11886,14 @@ Provide only the answer, nothing else.`;
     },
     toggleMousePassthrough: () => requestMousePassthrough(!isMousePassthrough),
     takeScreenshot: async () => {
+      const preserveFocus = isStealthRef.current;
       try {
         const data = await pendingShotsRef.current.track(
           window.electronAPI.takeScreenshot() as Promise<{ path: string; preview: string } | null>,
         );
         // A send pressed while this was capturing already took it along.
         if (data && data.path && !pendingShotsRef.current.claimed(data.path)) {
+          if (preserveFocus) armStealthExpansion();
           handleScreenshotAttach(data);
         }
       } catch (err) {
@@ -11875,9 +11901,11 @@ Provide only the answer, nothing else.`;
       }
     },
     selectiveScreenshot: async () => {
+      const preserveFocus = isStealthRef.current;
       try {
         const data = await window.electronAPI.takeSelectiveScreenshot();
         if (data && !data.cancelled && data.path) {
+          if (preserveFocus) armStealthExpansion();
           handleScreenshotAttach(data as { path: string; preview: string });
         }
       } catch (err) {
@@ -11903,12 +11931,14 @@ Provide only the answer, nothing else.`;
     },
     toggleMousePassthrough: () => requestMousePassthrough(!isMousePassthrough),
     takeScreenshot: async () => {
+      const preserveFocus = isStealthRef.current;
       try {
         const data = await pendingShotsRef.current.track(
           window.electronAPI.takeScreenshot() as Promise<{ path: string; preview: string } | null>,
         );
         // A send pressed while this was capturing already took it along.
         if (data && data.path && !pendingShotsRef.current.claimed(data.path)) {
+          if (preserveFocus) armStealthExpansion();
           handleScreenshotAttach(data);
         }
       } catch (err) {
@@ -11916,9 +11946,11 @@ Provide only the answer, nothing else.`;
       }
     },
     selectiveScreenshot: async () => {
+      const preserveFocus = isStealthRef.current;
       try {
         const data = await window.electronAPI.takeSelectiveScreenshot();
         if (data && !data.cancelled && data.path) {
+          if (preserveFocus) armStealthExpansion();
           handleScreenshotAttach(data as { path: string; preview: string });
         }
       } catch (err) {
@@ -12144,7 +12176,7 @@ Provide only the answer, nothing else.`;
       const handlers = handlersRef.current;
       const generalHandlers = generalHandlersRef.current;
 
-      isStealthRef.current = true;
+      armStealthExpansion();
 
       if (action === 'whatToAnswer') handlers.handleWhatToSay();
       else if (action === 'shorten') handlers.handleFollowUp('shorten');
@@ -12174,11 +12206,6 @@ Provide only the answer, nothing else.`;
       else if (action === 'takeScreenshot') generalHandlers.takeScreenshot();
       else if (action === 'selectiveScreenshot') generalHandlers.selectiveScreenshot();
       else if (action === 'activeWindowScreenshot') generalHandlers.activeWindowScreenshot();
-
-      // Safety reset if it didn't trigger an expansion
-      setTimeout(() => {
-        isStealthRef.current = false;
-      }, 500);
     });
     return unsubscribe;
   }, []);
